@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Everborne Utilities (SGT ETA + New Message Notifier + AI Flavour Text + Favourites)
 // @namespace    http://tampermonkey.net/
-// @version      1.7.1
+// @version      1.8.0
 // @description  SGT arrival time on travel + tab flash & beep when new messages arrive + Gemini API roleplay flavour text + sidebar favourites menu
 // @author       Gemini / Claude
 // @match        https://www.everborne.com/play.php*
