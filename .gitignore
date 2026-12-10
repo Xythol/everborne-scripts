@@ -1,0 +1,14 @@
+# Android Studio / IntelliJ
+.idea/
+*.iml
+
+# Gradle build outputs and caches
+.gradle/
+build/
+local.properties
+
+# Android generated
+everborne-android/.idea/
+everborne-android/.gradle/
+everborne-android/app/build/
+everborne-android/local.properties
