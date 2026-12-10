@@ -31,12 +31,25 @@
     // AI Flavour Text config
     const AI_BUTTON_LABEL     = '✨ Flavour';
     const CHARACTER_NAME      = 'Zythol'; // ← Change this to your character's name
-    const GEMINI_API_KEY      = 'AIzaSyBgSUWGZIIJLdlyIl97ypFCggE1HnLtOT0'; // ← Get one at aistudio.google.com
-    const GEMINI_MODEL        = 'gemini-2.5-flash';  // Fast and cheap, good instruction following
+    // The Gemini API key is NOT stored in this file (the repo is public, so Google revokes leaked keys).
+    // Paste it once with the 🔑 button in the Feed Summary card; it is kept in this browser's localStorage only.
+    const GEMINI_KEY_STORAGE  = 'eb_gemini_api_key';
+    const GEMINI_KEY_BAD_FLAG = 'eb_gemini_key_bad'; // Set when Gemini rejects the key; makes the 🔑 button reappear
+    const getGeminiKey = () => (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+    function noteGeminiResult(ok, status, message) {
+        if (ok) {
+            if (localStorage.getItem(GEMINI_KEY_BAD_FLAG)) localStorage.removeItem(GEMINI_KEY_BAD_FLAG);
+        } else if ([400, 401, 403].includes(status) && /api key|leak|permission|expired|invalid|not valid|denied/i.test(message || '')) {
+            localStorage.setItem(GEMINI_KEY_BAD_FLAG, '1');
+        }
+        window.ebRefreshGeminiKeyUI?.();
+    }
+    // gemini-3.5-flash-lite rejects the old thinkingBudget:0 setting (400 "invalid argument"); thinkingLevel is its equivalent
+    const GEMINI_THINKING     = { thinkingLevel: 'minimal' };
+    const GEMINI_MODEL        = 'gemini-3.5-flash-lite';  // The model Google actually served for the old 'gemini-2.5-flash' name
 
     // Feed Summary config
     const FEED_SUMMARY_CHUNK_CHAR_LIMIT = 3000;              // Max chars per summarization chunk (~750-1000 tokens)
-    const FEED_SUMMARY_SESSION_IDLE_MS  = 30 * 60 * 1000;    // Recreate the AI session after this much idle time
 
     const AI_SYSTEM_PROMPT = `You are a fantasy roleplay text enhancer for a game called Everborne.
 Rewrite the player's message as third-person roleplay prose.
@@ -122,10 +135,21 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
         }
     }
 
-    const sgtObserver = new MutationObserver(() => {
-        sgtObserver.disconnect();
-        addSGT();
-        startSgtObserver();
+    // The scan walks every text node on the page, so run it at most once per 250ms and skip
+    // changes that only happen inside our own Feed Summary card (its status timer ticks every second).
+    let sgtPending = null;
+    const inOwnCard = m => {
+        const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        return !!el?.closest?.('#eb-feed-summary-card');
+    };
+    const sgtObserver = new MutationObserver(mutations => {
+        if (sgtPending || mutations.every(inOwnCard)) return;
+        sgtPending = setTimeout(() => {
+            sgtPending = null;
+            sgtObserver.disconnect();
+            addSGT();
+            startSgtObserver();
+        }, 250);
     });
 
     function startSgtObserver() {
@@ -136,7 +160,7 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
     startSgtObserver();
 
     // ────────────────────────────────────────────────────────────────
-    //  FEATURE 4 — SGT ETA on project timers
+    //  FEATURE 2 — SGT ETA on project timers
     // ────────────────────────────────────────────────────────────────
     const projectTimeRegex = /(?:(\d+)h)?\s*(?:(\d+)m)?/;
 
@@ -181,7 +205,7 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
     addProjectSGT();
 
     // ────────────────────────────────────────────────────────────────
-    //  FEATURE 2 — New Message Notifier
+    //  FEATURE 3 — New Message Notifier
     // ────────────────────────────────────────────────────────────────
     const originalTitle = document.title;
     let flashTimer = null;
@@ -248,18 +272,27 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
         );
         console.log(`[Everborne Notifier] Ready — ${seenIds.size} existing posts snapshotted.`);
 
+        // Ids grow over time, so a card with an id below the newest one we've seen is an OLDER post that
+        // was loaded by scrolling (including our own auto-scroll) — not a new message.
+        let maxId = Math.max(0, ...Array.from(seenIds, Number).filter(Number.isFinite));
+        function noteCard(card) {
+            const id = card.getAttribute('data-event-list-id');
+            if (!id || seenIds.has(id)) return;
+            seenIds.add(id);
+            const n = Number(id);
+            if (Number.isFinite(n)) {
+                if (n <= maxId) return;
+                maxId = n;
+            }
+            handleNewCard(card);
+        }
+
         const feedObserver = new MutationObserver(mutations => {
             for (const mutation of mutations) {
                 for (const node of mutation.addedNodes) {
                     if (!(node instanceof HTMLElement)) continue;
-                    if (node.classList.contains('event-card')) {
-                        const id = node.getAttribute('data-event-list-id');
-                        if (id && !seenIds.has(id)) { seenIds.add(id); handleNewCard(node); }
-                    }
-                    node.querySelectorAll?.('.event-card').forEach(card => {
-                        const id = card.getAttribute('data-event-list-id');
-                        if (id && !seenIds.has(id)) { seenIds.add(id); handleNewCard(card); }
-                    });
+                    if (node.classList.contains('event-card')) noteCard(node);
+                    node.querySelectorAll?.('.event-card').forEach(noteCard);
                 }
             }
         });
@@ -273,83 +306,43 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  FEATURE 3 — Gemini API Flavour Text Button
+    //  FEATURE 4 — Gemini API Flavour Text Button
     // ────────────────────────────────────────────────────────────────
 
     /**
-     * Returns the Chrome built-in AI session factory, or null if unavailable.
-     * Supports both the current LanguageModel API (Chrome 138+) and the older
-     * window.ai.languageModel API.
+     * Shared Gemini API request used by every feature. Returns the reply text.
+     * Reports success/failure to noteGeminiResult so the 🔑 button reappears if the key is rejected.
      */
-    function getChromeAIFactory() {
-        if (typeof window.LanguageModel !== 'undefined') return window.LanguageModel;
-        if (window.ai?.languageModel)                    return window.ai.languageModel;
-        return null;
-    }
-
-    /**
-     * Calls Chrome's built-in Gemini Nano to generate roleplay flavour text.
-     * Throws if the API is unavailable or the model is not downloaded.
-     */
-    async function callChromeAI(userText) {
-        const factory = getChromeAIFactory();
-        if (!factory) throw new Error('Chrome built-in AI is not available in this browser.');
-
-        const availability = await factory.availability?.() ?? await factory.capabilities?.().then(c => c.available) ?? 'no';
-        if (availability === 'no') throw new Error('Chrome AI model is not available on this device.');
-
-        const session = await factory.create({
-            systemPrompt: AI_SYSTEM_PROMPT,
-        });
-
-        try {
-            const result = await session.prompt(
-                `Enhance this message into a single roleplay sentence. Output only the sentence, nothing else:\n\n${userText}`
-            );
-            return result?.trim() || '';
-        } finally {
-            session.destroy?.();
-        }
-    }
-
-    /**
-     * Calls the Gemini API to generate roleplay flavour text.
-     */
-    async function callGemini(userText) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-
+    async function geminiGenerate({ system, text, temperature = 0.3, maxTokens = 1024, json = false }) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
         const response = await fetch(url, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': getGeminiKey() }, // header, not ?key=, so it never appears in a URL
             body: JSON.stringify({
-                systemInstruction: {
-                    parts: [{ text: AI_SYSTEM_PROMPT }]
-                },
-                contents: [{
-                    role: 'user',
-                    parts: [{ text: `Enhance this message into a single roleplay sentence. Output only the sentence, nothing else:\n\n${userText}` }]
-                }],
+                systemInstruction: { parts: [{ text: system }] },
+                contents: [{ role: 'user', parts: [{ text }] }],
                 generationConfig: {
-                    temperature: 0.9,
-                    maxOutputTokens: 1024,
+                    temperature,
+                    maxOutputTokens: maxTokens,
                     candidateCount: 1,
-                    thinkingConfig: {
-                        thinkingBudget: 0
-                    }
+                    thinkingConfig: GEMINI_THINKING,
+                    ...(json ? { responseMimeType: 'application/json' } : {})
                 }
             }),
         });
-
         if (!response.ok) {
-            const err = await response.json();
+            const err = await response.json().catch(() => ({}));
+            noteGeminiResult(false, response.status, err.error?.message);
             throw new Error(err.error?.message || `HTTP ${response.status}`);
         }
-
+        noteGeminiResult(true);
         const data = await response.json();
         return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
     }
+
+    const flavourPrompt = userText =>
+        `Enhance this message into a single roleplay sentence. Output only the sentence, nothing else:\n\n${userText}`;
+    const callGemini   = userText => geminiGenerate({ system: AI_SYSTEM_PROMPT, text: flavourPrompt(userText), temperature: 0.9 });
 
     /**
      * Finds the game's chat / post textbox. Everborne typically uses a
@@ -463,8 +456,8 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
                 return;
             }
 
-            if (GEMINI_API_KEY === 'YOUR_API_KEY_HERE') {
-                showToast('⚠️ Please set your Gemini API key in the script config!', 'error', 6000);
+            if (!getGeminiKey()) {
+                showToast('⚠️ No Gemini API key yet — use the 🔑 button in the Feed Summary card to add one.', 'error', 6000);
                 return;
             }
 
@@ -472,26 +465,13 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
             btn.textContent = '⏳ Thinking…';
 
             try {
-                let result = '';
-                let usedFallback = false;
-
-                try {
-                    result = await callGemini(raw);
-                } catch (geminiErr) {
-                    console.warn('[Everborne AI] Gemini failed, trying Chrome built-in AI…', geminiErr.message);
-                    btn.textContent = '⏳ Trying local AI…';
-                    result = await callChromeAI(raw);
-                    usedFallback = true;
-                }
+                const result = await callGemini(raw);
 
                 if (result) {
                     lastOriginalText      = raw;
                     undoBtn.style.display = 'inline-flex';
                     setTextboxValue(box, result);
-                    showToast(
-                        usedFallback ? '✨ Flavour text applied! (Chrome Nano)' : '✨ Flavour text applied! (Gemini API)',
-                        'success'
-                    );
+                    showToast('✨ Flavour text applied!', 'success');
                 } else {
                     showToast('AI returned an empty response. Try again.', 'warning');
                 }
@@ -1640,9 +1620,6 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
     //  FEATURE 9 — AI Feed Summary
     // ────────────────────────────────────────────────────────────────
     (() => {
-        let summarizing = false;
-        let feedSummarySession = null;
-        let feedSummarySessionLastUsedAt = 0;
 
         // ── Post collection — last N posts in the feed, newest-first ──────
         function collectRecentPosts(container, count) {
@@ -1666,101 +1643,25 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
             return children.slice(0, dividerIndex).filter(el => el.matches('[data-feed-kind="post"]'));
         }
 
-        function extractPostText(postEl) {
-            const card = postEl.matches('.event-card') ? postEl : (postEl.querySelector('.event-card') || postEl);
-            const name = card.querySelector('p')?.textContent.trim() || 'Unknown';
-            const body = card.querySelector('.event-body')?.textContent.trim() || '';
-            return body ? `${name}: ${body}` : null;
-        }
-
-        // Set by runSummarization while a card is active, so session creation
-        // (which may trigger a one-time model download) can report progress into it.
-        let currentStatusFn = () => {};
-
-        // Set by runSummarization at the start of each run; promptFeedSummary flips
-        // this on if any call had to fall back to the local model, so the final
-        // status line can note it (mirrors Feature 3's usedFallback messaging).
-        let lastRunUsedFallback = false;
-
-        // ── Gemini API path (same request shape as Feature 3's callGemini) ──
-        async function callFeedSummaryGemini(text) {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    systemInstruction: { parts: [{ text: FEED_SUMMARY_SYSTEM_PROMPT }] },
-                    contents: [{ role: 'user', parts: [{ text }] }],
-                    generationConfig: {
-                        temperature: 0.3, // Low — factual condensation, not creative writing
-                        maxOutputTokens: 1024,
-                        candidateCount: 1,
-                        thinkingConfig: { thinkingBudget: 0 }
-                    }
-                }),
-            });
-            if (!response.ok) {
-                const err = await response.json();
-                throw new Error(err.error?.message || `HTTP ${response.status}`);
-            }
-            const data = await response.json();
-            return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-        }
-
-        // ── Chrome built-in AI path — reused session across calls (unlike Feature
-        // 3's per-click session), recreated on idle timeout or a failed prompt() ──
-        async function getFeedSummarySession() {
-            const idle = Date.now() - feedSummarySessionLastUsedAt;
-            if (feedSummarySession && idle < FEED_SUMMARY_SESSION_IDLE_MS) return feedSummarySession;
-
-            destroyFeedSummarySession();
-            const factory = getChromeAIFactory();
-            if (!factory) throw new Error("Chrome built-in AI is not available in this browser.");
-
-            // create() itself performs the model download when needed — the monitor
-            // just surfaces progress while that happens.
-            feedSummarySession = await factory.create({
-                systemPrompt: FEED_SUMMARY_SYSTEM_PROMPT,
-                monitor(m) {
-                    m.addEventListener('downloadprogress', e => {
-                        currentStatusFn(`⬇ Downloading local AI model… ${Math.round(e.loaded * 100)}%`);
-                    });
-                },
-            });
-            feedSummarySessionLastUsedAt = Date.now();
-            return feedSummarySession;
-        }
-
-        function destroyFeedSummarySession() {
-            try { feedSummarySession?.destroy?.(); } catch (e) { /* ignore */ }
-            feedSummarySession = null;
-        }
-
-        async function callFeedSummaryChromeAI(text) {
-            const session = await getFeedSummarySession();
-            try {
-                const result = await session.prompt(text);
-                feedSummarySessionLastUsedAt = Date.now();
-                return result?.trim() || '';
-            } catch (err) {
-                destroyFeedSummarySession(); // Session likely invalidated — next call gets a fresh one
-                throw err;
-            }
-        }
-
-        // Try Gemini first (same priority as Feature 3), fall back to the local
-        // on-device model only if Gemini fails or no key is configured.
-        async function promptFeedSummary(text) {
-            if (GEMINI_API_KEY && GEMINI_API_KEY !== 'YOUR_API_KEY_HERE') {
+        // Every AI request in the feed summary goes through here (Gemini only).
+        // "High demand" (503) is Google being busy, not a rate limit, so retry with growing pauses
+        const AI_RETRY_WAITS_MS = [8000, 15000, 25000, 40000];
+        async function promptFeedSummary(text, opts = {}) {
+            if (!getGeminiKey()) throw new Error('No Gemini API key — use the 🔑 button to add one.');
+            for (let attempt = 0; ; attempt++) {
                 try {
-                    return await callFeedSummaryGemini(text);
-                } catch (geminiErr) {
-                    console.warn('[Everborne FeedSummary] Gemini failed, trying Chrome built-in AI…', geminiErr.message);
-                    currentStatusFn('⚠ Gemini unavailable, trying local AI…');
-                    lastRunUsedFallback = true;
+                    return await geminiGenerate({
+                        system: opts.system || FEED_SUMMARY_SYSTEM_PROMPT,
+                        text, temperature: 0.3, maxTokens: opts.maxTokens || 1024, json: opts.json,
+                    });
+                } catch (e) {
+                    const msg = (e && e.message) || '';
+                    gLog(`Gemini attempt ${attempt + 1} failed:`, msg);
+                    if (attempt >= AI_RETRY_WAITS_MS.length || /api key|leak|permission|not valid|invalid argument/i.test(msg)) throw e;
+                    opts.onRetry?.(attempt + 1, AI_RETRY_WAITS_MS.length);
+                    await new Promise(r => setTimeout(r, AI_RETRY_WAITS_MS[attempt]));
                 }
             }
-            return callFeedSummaryChromeAI(text);
         }
 
         // ── Chunking — chunk-and-combine, never silently drop old posts ──
@@ -1797,240 +1698,810 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
             );
         }
 
-        async function summarizePosts(postEls, onProgress) {
-            const chronological = [...postEls].reverse(); // DOM is newest-first
-            const postTexts = chronological.map(extractPostText).filter(Boolean);
+        // `cache` keeps finished parts between attempts, so a retry resumes at the part that failed
+        async function summarizeTexts(postTexts, onProgress, cache = { partials: [] }) {
             if (!postTexts.length) return null;
 
             const chunks = buildChunks(postTexts, FEED_SUMMARY_CHUNK_CHAR_LIMIT);
             if (chunks.length === 1) return summarizeChunk(chunks[0].join('\n\n'), 0, 1);
 
-            const partials = [];
+            if (cache.total !== chunks.length) cache.partials = [];
+            cache.total = chunks.length;
             for (let i = 0; i < chunks.length; i++) {
+                if (cache.partials[i]) continue;
                 onProgress?.(i + 1, chunks.length);
-                partials.push(await summarizeChunk(chunks[i].join('\n\n'), i, chunks.length));
+                if (i > 0) await new Promise(r => setTimeout(r, 4000));
+                try {
+                    cache.partials[i] = await summarizeChunk(chunks[i].join('\n\n'), i, chunks.length);
+                } catch (e) {
+                    e.partFailed = i + 1;
+                    throw e;
+                }
             }
-            return combineSummaries(partials);
+            return combineSummaries(cache.partials);
         }
 
-        // ── Persistent bar UI ────────────────────────────────────────────
-        function getEventsContainer() {
-            return document.getElementById('events');
+        // ── Remember the last-seen position across page reloads ──────────
+        // The game drops its divider on refresh, so while it is visible we store the
+        // id of the newest post you had already seen (the first post below it).
+        const LAST_SEEN_STORE_KEY = 'eb_last_seen_post_id';
+
+        function postIdOf(el) {
+            const card = el.matches('.event-card') ? el : el.querySelector('.event-card');
+            return card?.getAttribute('data-event-list-id') || null;
         }
 
-        function getPostCountPref() {
-            const n = parseInt(localStorage.getItem('eb_feed_summary_post_count'), 10);
-            return Number.isFinite(n) && n > 0 ? n : 10;
+        function rememberLastSeen() {
+            const container = getEventsContainer();
+            if (!container) return;
+            const children = Array.from(container.children);
+            const idx = children.findIndex(isDividerUsable);
+            if (idx === -1) return;
+            const firstSeen = children.slice(idx + 1).find(el => el.matches('[data-feed-kind="post"]'));
+            const id = firstSeen && postIdOf(firstSeen);
+            if (id) localStorage.setItem(LAST_SEEN_STORE_KEY, id);
         }
 
-        function setPostCountPref(n) {
-            localStorage.setItem('eb_feed_summary_post_count', String(n));
+        // Re-check whenever the feed changes (throttled) instead of polling on a timer
+        function watchLastSeen(container) {
+            rememberLastSeen();
+            let pending = null;
+            new MutationObserver(() => {
+                if (pending) return;
+                pending = setTimeout(() => { pending = null; rememberLastSeen(); }, 500);
+            }).observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
         }
 
-        function getCollapsedPref() {
-            return localStorage.getItem('eb_feed_summary_collapsed') === 'true';
+        // Posts newer than the remembered one, or null when there is none / it has scrolled out of the feed
+        function collectPostsSinceSavedMarker(container) {
+            const saved = localStorage.getItem(LAST_SEEN_STORE_KEY);
+            if (!saved) return null;
+            const children = Array.from(container.children);
+            const idx = children.findIndex(el => el.matches('[data-feed-kind="post"]') && postIdOf(el) === saved);
+            if (idx === -1) return null;
+            return children.slice(0, idx).filter(el => el.matches('[data-feed-kind="post"]'));
         }
 
-        function applyCollapsedState(card, collapsed) {
-            const body = card.querySelector('#eb-feed-summary-body');
-            const status = card.querySelector('#eb-feed-summary-status');
-            const collapseBtn = card.querySelector('#eb-feed-summary-collapse');
-            if (body) body.style.display = collapsed ? 'none' : '';
-            if (status) status.style.display = collapsed ? 'none' : '';
-            if (collapseBtn) collapseBtn.textContent = collapsed ? '▸' : '▾';
+        // ── Loading older posts ────────────────────────────────────────────
+        // The game loads older posts as you scroll down, so a scope can need posts that
+        // aren't in the DOM yet. These helpers scroll the feed to pull them in.
+        const LOAD_MAX_MS   = 90000;  // Hard cap on one loading run
+
+        // Every element that could be scrolling the feed: the feed, its scrollable ancestors, and the page itself
+        function getScrollables(container, includePage = true) {
+            const list = [];
+            for (let el = container; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+                const oy = getComputedStyle(el).overflowY;
+                if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') list.push(el);
+            }
+            if (includePage) list.push(document.scrollingElement || document.documentElement);
+            return list;
+        }
+        const isPageScroller = el => el === document.scrollingElement || el === document.documentElement;
+        const saveScroll = container => getScrollables(container).map(el => [el, el.scrollTop]);
+        const restoreScrollPositions = saved => saved.forEach(([el, top]) => { el.scrollTop = top; });
+
+        const countPostEls = container => container.querySelectorAll('[data-feed-kind="post"]').length;
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+        // A "load more" style control, if the game shows one near the feed
+        function findLoadMoreButton(container) {
+            const scope = container.parentElement || document;
+            return Array.from(scope.querySelectorAll('button, a, [role="button"]')).find(el =>
+                el.offsetParent !== null && !el.disabled && el.id !== 'events-jump-last-seen' &&
+                /\b(load|show|view)\b.*\b(more|older|earlier|previous)\b|\bolder (posts|events)\b/i.test(el.textContent || el.title || ''));
         }
 
-        function setCollapsed(collapsed) {
-            localStorage.setItem('eb_feed_summary_collapsed', collapsed ? 'true' : 'false');
-            const card = document.getElementById('eb-feed-summary-card');
-            if (card) applyCollapsedState(card, collapsed);
+        // Scrolls toward older posts until done() is true, or the feed stops growing. Returns true if done() was met.
+        // After each scroll it waits for the game's load to land (child count or scroll height grows) before scrolling again.
+        // Only several clear failed attempts in a row are treated as "end of feed".
+        const LOAD_WAIT_MS = 5000;     // How long to wait for one scroll to produce new content
+        const LOAD_MAX_FAILS = 3;      // Consecutive empty attempts before concluding there is nothing more
+        let lastLoadEnd = '';          // 'end' | 'timeout' | '' — why the last loadUntil stopped
+        async function loadUntil(container, done, onTick) {
+            const t0 = Date.now();
+            lastLoadEnd = '';
+            let scrollables = getScrollables(container, false);
+            const pageMode = scrollables.length === 0;
+            if (pageMode) scrollables = getScrollables(container, true);
+            const sig = () => container.children.length + ':' + scrollables.map(e => e.scrollHeight).join(',');
+            const describe = () => scrollables.map(e => `${e.id ? '#' + e.id : (e.className || e.tagName)}[top ${e.scrollTop}/${e.scrollHeight}, view ${e.clientHeight}]`);
+            gLog('Loading older posts. page-scroll fallback:', pageMode, '|', describe(), '| posts:', countPostEls(container));
+            let fails = 0, lastPosts = countPostEls(container);
+            while (!done()) {
+                if (Date.now() - t0 > LOAD_MAX_MS) { lastLoadEnd = 'timeout'; gLog('Loading stopped: time cap'); return false; }
+                const before = sig();
+                // Scroll in steps like a real wheel so any scroll listener or observer fires, ending at the very bottom
+                for (const el of scrollables) {
+                    const max = el.scrollHeight - el.clientHeight;
+                    el.scrollTop = Math.max(0, max - Math.max(80, el.clientHeight));
+                }
+                await sleep(80);
+                for (const el of scrollables) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 40);
+                await sleep(80);
+                for (const el of scrollables) el.scrollTop = el.scrollHeight;
+                if (pageMode) container.lastElementChild?.scrollIntoView?.({ block: 'end' });
+                container.dispatchEvent(new Event('scroll'));
+                // Wait for the game's load to land
+                const w0 = Date.now();
+                let grew = false;
+                while (Date.now() - w0 < LOAD_WAIT_MS) {
+                    await sleep(150);
+                    if (sig() !== before) { grew = true; break; }
+                }
+                if (grew) {
+                    await sleep(250); // let the batch finish rendering
+                    fails = 0;
+                    const n = countPostEls(container);
+                    if (n !== lastPosts) { lastPosts = n; onTick?.(n); }
+                    continue;
+                }
+                fails++;
+                const more = findLoadMoreButton(container);
+                if (more) { gLog('Clicking load-more control:', (more.textContent || '').trim().slice(0, 40)); more.click(); }
+                gLog('No new content after scroll (attempt', fails + '/' + LOAD_MAX_FAILS + ') |', describe());
+                if (fails >= LOAD_MAX_FAILS) {
+                    lastLoadEnd = 'end';
+                    gLog('Loading stopped: end of feed (nothing new after', fails, 'attempts) | last child:', container.lastElementChild?.outerHTML.slice(0, 160));
+                    return false;
+                }
+            }
+            return true;
         }
+
+        // Click the game's own "Last seen" jump button and wait for the divider to appear
+        async function jumpToLastSeen(container, onTick) {
+            const btn = document.getElementById('events-jump-last-seen');
+            if (!btn || btn.disabled) { gLog('Last-seen jump button:', btn ? 'disabled' : 'not found'); return false; }
+            gLog('Clicking the game\'s last-seen button. mode:', btn.getAttribute('data-jump-mode'));
+            btn.click();
+            await sleep(400);
+            return loadUntil(container, () => Array.from(container.children).some(isDividerUsable), onTick);
+        }
+
+        // ── Conversation grouping (manual, button-triggered) ─────────────────
+        // Debug trail: every step logs to the console, and the same lines are kept in
+        // window.ebGroupDebug so they can be copied with: copy(ebGroupDebug.join('\n'))
+        // Status line with a live elapsed-seconds counter, so a slow request visibly keeps working
+        function startStatusTimer(card, initialMessage) {
+            let base = initialMessage;
+            const t0 = Date.now();
+            const render = () => setStatus(card, `${base} (${Math.round((Date.now() - t0) / 1000)}s)`);
+            render();
+            const id = setInterval(render, 1000);
+            return { set(msg) { base = msg; render(); }, stop() { clearInterval(id); } };
+        }
+
+        window.ebGroupDebug = [];
+        function gLog(...args) {
+            const line = `[${new Date().toLocaleTimeString()}] ` + args.map(a => {
+                if (typeof a === 'string') return a;
+                try { return JSON.stringify(a); } catch (e) { return String(a); }
+            }).join(' ');
+            window.ebGroupDebug.push(line);
+            if (window.ebGroupDebug.length > 300) window.ebGroupDebug.shift();
+            console.log('[Everborne Group]', ...args);
+        }
+
+        const GROUP_BATCH_POSTS   = 60;   // Max posts per grouping request
+        const GROUP_BATCH_CHARS   = 7000; // Max snippet characters per grouping request
+        const GROUP_SNIPPET_CHARS = 160;  // Characters of each post sent for grouping
+        const GROUP_BATCH_DELAY_MS = 6500; // Pause between batches (free tier allows roughly 10 requests/min)
+
+        const GROUP_SYSTEM_PROMPT = `You organise posts from a text-based roleplay game into conversations. You will receive numbered posts in chronological order, formatted as "[number] Author: text". Group together posts that belong to the same conversation, scene or topic.
+RULES:
+- Replies can arrive hours later and often do not name the person they answer. Use meaning (topic, who was asked what, who was addressed) to match them.
+- Posts by different authors who are talking to each other belong in one group. One person narrating their own solo activity (working, travelling, describing a scene) with no one else involved goes in a group titled "Solo / ambient".
+- Every post number must appear in exactly one group. Never invent numbers.
+- Titles are 2-6 words, plain and descriptive (e.g. "Llama taming trip planning"). If a list of existing group titles is supplied and a post continues one of them, reuse that exact title.
+- Output JSON only, exactly: {"groups":[{"title":"...","posts":[1,2,5]}]}`;
+
+        // ── Character name — detected from the page, never hardcoded ──────
+        // Fallback when the page panel isn't present: own posts carry data-event-actor="You"
+        // with the real name only inside the text, so find the capitalised word that dominates the newest own
+        // posts and never appears in lowercase anywhere in the feed (rules out "He", "The"…).
+        function detectCharacterName(container) {
+            const override = (localStorage.getItem('eb_char_name_override') || '').trim();
+            if (override) return override;
+
+            // Primary source: the character panel on the game page (#charStatus h4 span)
+            const pageName = document.querySelector('#charStatus h4 span.clickable-text, #charStatus h4 span')?.textContent.trim();
+            if (pageName) {
+                localStorage.setItem('eb_char_name_detected', pageName);
+                return pageName;
+            }
+
+            const own = Array.from(container.querySelectorAll('.event-card[data-event-actor="You"]'))
+                .filter(c => (c.getAttribute('data-event-type') || '0') === '0')
+                .slice(0, 25); // DOM is newest-first, so a recent name change wins
+            if (own.length >= 2) {
+                const feedText = container.textContent;
+                const lowerWords = new Set((feedText.match(/[a-zà-ÿ][\wà-ÿ'’-]*/g) || []).map(w => w.toLowerCase()));
+                const counts = new Map();
+                for (const card of own) {
+                    const text = card.querySelector('.event-body')?.textContent || '';
+                    const seen = new Set(
+                        (text.match(/(?<![\p{L}'’])\p{Lu}[\p{L}-]+/gu) || [])
+                    );
+                    for (const w of seen) {
+                        if (lowerWords.has(w.toLowerCase())) continue;
+                        counts.set(w, (counts.get(w) || 0) + 1);
+                    }
+                }
+                const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+                if (best && best[1] >= 2) {
+                    localStorage.setItem('eb_char_name_detected', best[0]);
+                    return best[0];
+                }
+            }
+            return localStorage.getItem('eb_char_name_detected') || CHARACTER_NAME;
+        }
+
+        function escapeRegex(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+        // ── Post model for grouping ───────────────────────────────────────
+        function buildPostModels(postEls) {
+            return [...postEls].reverse().map((el, i) => {
+                const card = el.matches('.event-card') ? el : (el.querySelector('.event-card') || el);
+                const actor = card.getAttribute('data-event-actor') || '';
+                const labelEl = card.querySelector('p');
+                let label = actor;
+                if (labelEl) { // the <p> also holds the date popover — drop it so only the name remains
+                    const clone = labelEl.cloneNode(true);
+                    clone.querySelectorAll('.event-date-popover, small').forEach(n => n.remove());
+                    label = clone.textContent.replace(/\u00a0/g, ' ').trim() || actor;
+                }
+                if (/[<&]/.test(label)) label = new DOMParser().parseFromString(label, 'text/html').body.textContent.trim(); // actor attribute can hold HTML
+                label = label || 'Unknown';
+                return {
+                    n: i + 1,
+                    author: label,
+                    isOwn: actor === 'You',
+                    body: card.querySelector('.event-body')?.textContent.trim() || '',
+                    time: card.querySelector('.event-date-popover')?.textContent.trim() || '',
+                };
+            }).filter(p => p.body);
+        }
+
+        const modelText = p => `${p.author}: ${p.body}`;
+
+        function findMentions(models, name) {
+            const re = new RegExp(`(?<![\\p{L}])${escapeRegex(name)}(?![\\p{L}])`, 'iu');
+            return models.filter(p => !p.isOwn && re.test(p.body));
+        }
+
+        function makeBatches(models) {
+            const batches = [];
+            let cur = [], chars = 0;
+            for (const p of models) {
+                const len = Math.min(p.body.length, GROUP_SNIPPET_CHARS) + p.author.length + 8;
+                if (cur.length && (cur.length >= GROUP_BATCH_POSTS || chars + len > GROUP_BATCH_CHARS)) {
+                    batches.push(cur); cur = []; chars = 0;
+                }
+                cur.push(p); chars += len;
+            }
+            if (cur.length) batches.push(cur);
+            return batches;
+        }
+
+        function parseGroupJSON(raw) {
+            const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+            const start = cleaned.indexOf('{'), end = cleaned.lastIndexOf('}');
+            const obj = JSON.parse(start >= 0 ? cleaned.slice(start, end + 1) : cleaned);
+            return Array.isArray(obj.groups) ? obj.groups : [];
+        }
+
+        async function groupPosts(models, onProgress) {
+            const groups = new Map(); // lowercase title -> { title, posts: [] }
+            const byNumber = new Map(models.map(p => [p.n, p]));
+            const assigned = new Set();
+            const batches = makeBatches(models);
+            const failed = [];
+            let firstError = '';
+            gLog('Batches:', batches.map(b => b.length));
+
+            const runBatch = async b => {
+                const batch = batches[b];
+                onProgress?.(b + 1, batches.length);
+                const existing = [...groups.values()].map(g => `- ${g.title}`).join('\n');
+                const prompt =
+                    (existing ? `Existing group titles so far (reuse exact title when a post continues one):\n${existing}\n\n` : '') +
+                    `Posts:\n` +
+                    batch.map(p => `[${p.n}] ${p.author}: ${p.body.slice(0, GROUP_SNIPPET_CHARS)}`).join('\n');
+                gLog(`Batch ${b + 1}/${batches.length}: sending ${batch.length} posts, ${prompt.length} chars`);
+                try {
+                    const raw = await promptFeedSummary(prompt, {
+                        system: GROUP_SYSTEM_PROMPT, json: true, maxTokens: 4096,
+                        onRetry: (n, total) => onProgress?.(b + 1, batches.length, `Gemini busy, retrying (${n}/${total})…`),
+                    });
+                    gLog(`Batch ${b + 1} reply (${raw.length} chars):`, raw.slice(0, 300));
+                    for (const g of parseGroupJSON(raw)) {
+                        const title = String(g.title || 'Untitled').trim() || 'Untitled';
+                        const key = title.toLowerCase();
+                        for (const num of (g.posts || [])) {
+                            const p = byNumber.get(Number(num));
+                            if (!p || assigned.has(p.n) || !batch.includes(p)) continue;
+                            assigned.add(p.n);
+                            if (!groups.has(key)) groups.set(key, { title, posts: [] });
+                            groups.get(key).posts.push(p);
+                        }
+                    }
+                } catch (err) {
+                    console.warn('[Everborne FeedSummary] Grouping batch failed:', err.message);
+                    gLog(`Batch ${b + 1} FAILED:`, err && err.message);
+                    return err;
+                }
+                return null;
+            };
+
+            let failedIdx = [];
+            for (let b = 0; b < batches.length; b++) {
+                const err = await runBatch(b);
+                if (err) { failedIdx.push(b); firstError = firstError || err.message || 'unknown error'; }
+                if (b < batches.length - 1) await new Promise(r => setTimeout(r, GROUP_BATCH_DELAY_MS));
+            }
+            // One more pass over just the failed batches after a longer pause
+            if (failedIdx.length && !/api key|no gemini/i.test(firstError)) {
+                gLog('Retrying failed batches after a pause:', failedIdx.map(i => i + 1));
+                onProgress?.(failedIdx[0] + 1, batches.length, `retrying ${failedIdx.length} failed batch(es) after a pause…`);
+                await new Promise(r => setTimeout(r, 30000));
+                const still = [];
+                for (const b of failedIdx) {
+                    onProgress?.(b + 1, batches.length, 'retrying…');
+                    if (await runBatch(b)) still.push(b);
+                    await new Promise(r => setTimeout(r, GROUP_BATCH_DELAY_MS));
+                }
+                failedIdx = still;
+                if (!still.length) firstError = '';
+            }
+            failed.push(...failedIdx.map(i => i + 1));
+
+            const leftover = models.filter(p => !assigned.has(p.n));
+            gLog('Grouping done. groups:', groups.size, '| assigned:', assigned.size, '| unsorted:', leftover.length, '| failed batches:', failed);
+            const result = [...groups.values()].map(g => ({ ...g, posts: g.posts.sort((a, b) => a.n - b.n) }));
+            // Most recent activity first
+            result.sort((a, b) => b.posts[b.posts.length - 1].n - a.posts[a.posts.length - 1].n);
+            if (leftover.length) result.push({ title: 'Unsorted', posts: leftover });
+            return { groups: result, failedBatches: failed, firstError };
+        }
+
+        // ── Shared UI helpers ─────────────────────────────────────────────
+        const BTN_STYLE = `
+            background: rgb(26, 42, 58); border: 1px solid rgb(74, 144, 217);
+            border-radius: 4px; color: rgb(74, 144, 217);
+            font-size: 0.9em; font-family: inherit; cursor: pointer; padding: 2px 8px;
+        `;
+        const INPUT_STYLE = `
+            background:#16213e; border:1px solid rgba(255,255,255,0.2);
+            border-radius:4px; color:#e0e0e0; padding:3px 6px; font-family:inherit;
+        `;
+        const DEFAULT_LOOKBACK = 50; // Posts used when there's no last-seen marker and no number typed
+
+        function makeBtn(text, { id, title, onClick } = {}) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = text;
+            b.style.cssText = BTN_STYLE;
+            if (id) b.id = id;
+            if (title) b.title = title;
+            if (onClick) b.addEventListener('click', onClick);
+            return b;
+        }
+
+        // Inline text-entry row (no pop-up dialogs, so it also works inside the Android WebView)
+        function buildInlineForm({ id, placeholder, password = false, allowEmpty = false, onSave, onOpen }) {
+            const form = document.createElement('div');
+            form.id = id;
+            form.style.cssText = 'display:none; gap:6px; align-items:center; margin-top:6px; flex-wrap:wrap;';
+            const input = document.createElement('input');
+            input.type = password ? 'password' : 'text';
+            input.autocomplete = 'off';
+            input.placeholder = placeholder;
+            input.style.cssText = INPUT_STYLE + 'flex:1; min-width:180px;';
+            const save = makeBtn('Save', { onClick: () => {
+                const v = input.value.trim();
+                if (!v && !allowEmpty) return;
+                input.value = '';
+                form.style.display = 'none';
+                onSave(v);
+            } });
+            const cancel = makeBtn('Cancel', { onClick: () => { input.value = ''; form.style.display = 'none'; } });
+            input.addEventListener('keydown', e => { if (e.key === 'Enter') save.click(); });
+            form.append(input, save, cancel);
+            form.toggle = () => {
+                const show = form.style.display === 'none';
+                form.style.display = show ? 'flex' : 'none';
+                if (show) { onOpen?.(input); input.focus(); }
+            };
+            return form;
+        }
+
+        // Copy the typeface the game uses for its own posts onto our card
+        function matchGameFont(card) {
+            const sample = document.querySelector('#events .event-card .event-body') || document.querySelector('#events .event-card');
+            if (!sample || !card) return;
+            const cs = getComputedStyle(sample);
+            card.style.fontFamily = cs.fontFamily;
+            card.style.fontSize = cs.fontSize;
+            card.style.lineHeight = cs.lineHeight;
+        }
+
+        function getEventsContainer() { return document.getElementById('events'); }
+        const getCard = () => document.getElementById('eb-feed-summary-card');
 
         function setStatus(card, message) {
             const status = card.querySelector('#eb-feed-summary-status');
             if (status) status.textContent = message || '';
         }
 
+        // One busy flag for everything (grouping, mentions, per-group summaries) so runs never overlap
+        let busy = false;
+        function setBusy(card, on, groupLabel) {
+            busy = on;
+            for (const id of ['eb-feed-summary-mentions-btn', 'eb-feed-summary-group-btn']) {
+                const btn = card.querySelector('#' + id);
+                if (btn) btn.disabled = on;
+            }
+            const groupBtn = card.querySelector('#eb-feed-summary-group-btn');
+            if (groupBtn) groupBtn.textContent = on && groupLabel ? groupLabel : 'Group';
+        }
+
+        // ── Group card ────────────────────────────────────────────────────
+        function buildPostRow(p, isLast) {
+            const row = document.createElement('div');
+            row.style.cssText = 'margin-top:8px; padding-top:8px; line-height:1.4; white-space:pre-wrap;' +
+                (isLast ? '' : ' border-top:1px solid rgba(255,255,255,0.25);');
+            const nameLine = document.createElement('div');
+            nameLine.style.cssText = 'margin-bottom:6px;'; // breathing room between the name line and the post text
+            const author = document.createElement('strong'); author.textContent = p.author;
+            const time = document.createElement('span');
+            time.style.cssText = 'opacity:0.5; font-size:0.85em;';
+            time.textContent = p.time ? `  ${p.time}` : '';
+            nameLine.append(author, time);
+            const text = document.createElement('div');
+            text.textContent = p.body;
+            row.append(nameLine, text);
+            return row;
+        }
+
+        function buildGroupHeader(title, posts, sumBtn) {
+            const head = document.createElement('div');
+            head.style.cssText = 'display:flex; align-items:center; gap:8px; padding:5px 8px; cursor:pointer;';
+            const arrow = document.createElement('span'); arrow.textContent = '▸';
+
+            const times = posts.map(p => p.time).filter(Boolean);
+            const range = times.length > 1 ? ` · ${times[0]} → ${times[times.length - 1]}` : (times[0] ? ` · ${times[0]}` : '');
+            const strong = document.createElement('strong'); strong.textContent = title;
+            const meta = document.createElement('span');
+            meta.style.cssText = 'opacity:0.65; font-size:0.9em;';
+            meta.textContent = ` (${posts.length})${range}`;
+            const who = document.createElement('div');
+            who.style.cssText = 'opacity:0.6; font-size:0.85em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;';
+            who.textContent = [...new Set(posts.map(p => p.author))].slice(0, 4).join(', ');
+            const label = document.createElement('span');
+            label.style.cssText = 'flex:1; min-width:0;';
+            label.append(strong, meta, who);
+
+            head.append(arrow, label, sumBtn);
+            return { head, arrow };
+        }
+
+        function buildGroupCard(title, posts, opts = {}) {
+            const wrap = document.createElement('div');
+            wrap.style.cssText = `border:1px solid ${opts.highlight ? 'rgba(255,200,80,0.6)' : 'rgba(255,255,255,0.12)'};
+                border-radius:5px; margin-top:6px; background:${opts.highlight ? 'rgba(255,200,80,0.07)' : 'rgba(255,255,255,0.03)'};`;
+
+            const sumBtn = makeBtn('Summarize');
+            const { head, arrow } = buildGroupHeader(title, posts, sumBtn);
+
+            const summaryBox = document.createElement('div');
+            summaryBox.style.cssText = 'display:none; padding:4px 10px; white-space:pre-wrap; line-height:1.4; border-top:1px dashed rgba(255,255,255,0.12);';
+
+            const list = document.createElement('div');
+            list.style.cssText = 'display:none; padding:4px 10px 8px; border-top:1px solid rgba(255,255,255,0.08); overflow:auto; resize:vertical; min-height:60px;'; // drag the bottom-right corner to resize
+            [...posts].reverse().forEach((p, i) => list.appendChild(buildPostRow(p, i === posts.length - 1))); // newest first
+
+            let open = false;
+            head.addEventListener('click', e => {
+                if (e.target === sumBtn) return;
+                open = !open;
+                arrow.textContent = open ? '▾' : '▸';
+                list.style.display = open ? '' : 'none';
+                // Start at up to 320px tall (or the content height if shorter); after that the user's drag decides
+                if (open && !list.dataset.sized) { list.style.height = Math.min(list.scrollHeight + 2, 320) + 'px'; list.dataset.sized = '1'; }
+            });
+
+            const sumCache = { partials: [] };
+            sumBtn.addEventListener('click', async e => {
+                e.stopPropagation();
+                const card = getCard();
+                if (busy || !card) return;
+                setBusy(card, true);
+                const timer = startStatusTimer(card, 'Summarizing…');
+                sumBtn.disabled = true; sumBtn.textContent = 'Summarizing…';
+                try {
+                    const summary = await summarizeTexts(posts.map(modelText), (i, n) => timer.set(`Summarizing part ${i} of ${n}…`), sumCache);
+                    timer.stop();
+                    summaryBox.textContent = summary || '(No summary produced.)';
+                    summaryBox.style.display = '';
+                    sumCache.partials = [];
+                    setStatus(card, '');
+                } catch (err) {
+                    console.error('[Everborne FeedSummary] Group summary error:', err);
+                    const done = sumCache.partials.filter(Boolean);
+                    if (done.length) {
+                        summaryBox.textContent = done.map((t, i) => `Part ${i + 1}:\n${t}`).join('\n\n');
+                        summaryBox.style.display = '';
+                    }
+                    setStatus(card, `⚠ Summary failed${err.partFailed ? ` at part ${err.partFailed}` : ''}: ${err.message}` +
+                        (done.length ? ` — ${done.length} part(s) saved above; click Summarize to resume.` : ''));
+                } finally {
+                    timer.stop();
+                    setBusy(card, false);
+                    sumBtn.disabled = false; sumBtn.textContent = 'Summarize';
+                }
+            });
+
+            wrap.append(head, summaryBox, list);
+            return wrap;
+        }
+
+        // ── Choosing which posts to look at ───────────────────────────────
+        async function loadLatest(container, n, timer) {
+            if (countPostEls(container) < n) {
+                timer.set(`Loading older posts… ${countPostEls(container)} of ${n} loaded`);
+                await loadUntil(container, () => countPostEls(container) >= n,
+                    c => timer.set(`Loading older posts… ${Math.min(c, n)} of ${n} loaded`));
+            }
+            return collectRecentPosts(container, n);
+        }
+
+        // Scope: a manual look-back number wins; otherwise the game's divider (jumping to it if it isn't
+        // loaded), then the position remembered from before a refresh, then the latest DEFAULT_LOOKBACK posts.
+        // Returns { postEls, scopeNote, warning } — warning is shown only when the result isn't what was asked for.
+        async function gatherPosts(container, manualN, timer) {
+            const savedScroll = saveScroll(container);
+            let restoreFeed = true; // false after the game's own jump, so the feed stays at the divider
+            try {
+                if (manualN > 0) {
+                    const postEls = await loadLatest(container, manualN, timer);
+                    const short = postEls.length < manualN;
+                    return {
+                        postEls,
+                        scopeNote: `Latest ${postEls.length} posts (manual)`,
+                        warning: short ? `⚠ Latest ${postEls.length} posts (you asked for ${manualN} — no more could be loaded)` : '',
+                    };
+                }
+
+                let postEls = collectPostsSinceLastSeen(container);
+                if (postEls) return { postEls, scopeNote: 'Since last seen', warning: '' };
+
+                timer.set('Jumping to last seen…');
+                if (await jumpToLastSeen(container, n => timer.set(`Loading to last seen… ${n} posts so far`))) {
+                    postEls = collectPostsSinceLastSeen(container);
+                    if (postEls) { restoreFeed = false; return { postEls, scopeNote: 'Since last seen', warning: '' }; }
+                }
+
+                const remembered = 'Since last seen (remembered from before the page reloaded)';
+                postEls = collectPostsSinceSavedMarker(container);
+                if (!postEls && localStorage.getItem(LAST_SEEN_STORE_KEY)) {
+                    timer.set('Loading older posts to reach the remembered position…');
+                    await loadUntil(container, () => collectPostsSinceSavedMarker(container) !== null,
+                        n => timer.set(`Loading older posts to reach the remembered position… ${n} so far`));
+                    postEls = collectPostsSinceSavedMarker(container);
+                }
+                if (postEls) return { postEls, scopeNote: remembered, warning: '' };
+
+                postEls = await loadLatest(container, DEFAULT_LOOKBACK, timer);
+                const note = `No last-seen marker found — using the latest ${postEls.length} posts`;
+                return { postEls, scopeNote: note, warning: `⚠ ${note}` };
+            } finally {
+                // Put the feed and page back where they were (after a game jump, only the page is restored)
+                restoreScrollPositions(restoreFeed ? savedScroll : savedScroll.filter(([el]) => isPageScroller(el)));
+            }
+        }
+
+        // ── Running Mentions / Group ──────────────────────────────────────
+        function renderMentions(out, mentions, name) {
+            if (mentions.length) {
+                out.appendChild(buildGroupCard(`🔔 Mentions ${name}`, mentions, { highlight: true }));
+                return;
+            }
+            const none = document.createElement('div');
+            none.style.cssText = 'opacity:0.6; margin-top:6px;';
+            none.textContent = `🔔 Nobody mentioned ${name} in these posts.`;
+            out.appendChild(none);
+        }
+
+        // Sorts the posts into conversation cards. Returns status notes for the caller to show.
+        async function runAiGrouping(models, out, timer) {
+            timer.set('Grouping…');
+            const { groups, failedBatches, firstError } = await groupPosts(models,
+                (i, n, extra) => timer.set(`Grouping batch ${i} of ${n}${extra ? ' — ' + extra : '…'}`));
+            groups.forEach(g => out.appendChild(buildGroupCard(g.title, g.posts)));
+            const notes = [];
+            if (failedBatches.length) notes.push(`⚠ Batch ${failedBatches.join(', ')} failed (${firstError}) — those posts are under "Unsorted". Click Group again to retry.`);
+            if (localStorage.getItem(GEMINI_KEY_BAD_FLAG)) notes.push('🔑 Gemini rejected your API key — use the 🔑 button to enter a new one.');
+            return notes;
+        }
+
+        // mode: 'group' (mentions card + AI grouping) or 'mentions' (name search only — no AI request)
+        async function runGrouping(mode = 'group') {
+            const container = getEventsContainer();
+            const card = getCard();
+            const out = document.getElementById('eb-feed-groups');
+            window.ebGroupDebug.length = 0;
+            gLog(`${mode === 'mentions' ? 'Mentions' : 'Group'} clicked. container:`, !!container, 'card:', !!card, 'out:', !!out, 'busy:', busy);
+            if (!container || !card || !out) return;
+            if (busy) { setStatus(card, 'Busy — wait for the current run to finish.'); return; }
+
+            const label = mode === 'mentions' ? 'Mentions' : 'Group';
+            const manualN = parseInt(card.querySelector('#eb-feed-summary-group-count')?.value, 10);
+            localStorage.setItem('eb_group_lookback', manualN > 0 ? String(manualN) : '');
+            if (getCollapsedPref()) setCollapsed(false);
+            matchGameFont(card);
+
+            setBusy(card, true, mode === 'group' ? 'Grouping…' : '');
+            const timer = startStatusTimer(card, 'Collecting posts…');
+            try {
+                const { postEls, scopeNote, warning } = await gatherPosts(container, manualN > 0 ? manualN : 0, timer);
+                const models = buildPostModels(postEls);
+                gLog('Scope:', scopeNote, '| post elements:', postEls.length, '| usable posts:', models.length, '| saved marker:', localStorage.getItem(LAST_SEEN_STORE_KEY));
+                out.textContent = '';
+                if (!models.length) { timer.stop(); setStatus(card, 'No new posts to group.'); return; }
+
+                const name = detectCharacterName(container);
+                const mentions = findMentions(models, name);
+                gLog('Character name:', name, '| mentions found:', mentions.length);
+                renderMentions(out, mentions, name); // shown right away — even if grouping later fails
+
+                const notes = warning ? [warning] : [];
+                if (mode === 'group') notes.push(...await runAiGrouping(models, out, timer));
+                timer.stop();
+                setStatus(card, notes.join(' '));
+            } catch (err) {
+                timer.stop();
+                console.error(`[Everborne FeedSummary] ${label} failed:`, err);
+                gLog('FAILED:', err && err.message, err && err.stack ? String(err.stack).split('\n').slice(0, 3).join(' | ') : '');
+                setStatus(card, `⚠ ${label} failed: ${err.message}`);
+            } finally {
+                timer.stop();
+                setBusy(card, false);
+            }
+        }
+
+        // ── The persistent card ───────────────────────────────────────────
+        function getCollapsedPref() {
+            return localStorage.getItem('eb_feed_summary_collapsed') === 'true';
+        }
+
+        function applyCollapsedState(card, collapsed) {
+            for (const sel of ['#eb-feed-summary-status', '#eb-feed-groups']) {
+                const el = card.querySelector(sel);
+                if (el) el.style.display = collapsed ? 'none' : '';
+            }
+            const collapseBtn = card.querySelector('#eb-feed-summary-collapse');
+            if (collapseBtn) collapseBtn.textContent = collapsed ? '▸' : '▾';
+        }
+
+        function setCollapsed(collapsed) {
+            localStorage.setItem('eb_feed_summary_collapsed', collapsed ? 'true' : 'false');
+            const card = getCard();
+            if (card) applyCollapsedState(card, collapsed);
+        }
+
+        function buildLookbackInput(onEnter) {
+            const input = document.createElement('input');
+            input.id = 'eb-feed-summary-group-count';
+            input.type = 'number';
+            input.min = '1';
+            input.placeholder = 'last seen';
+            input.title = 'Look back this many posts. Leave empty to use everything since last seen.';
+            input.value = localStorage.getItem('eb_group_lookback') || '';
+            input.style.cssText = INPUT_STYLE + 'width:68px;';
+            input.addEventListener('keydown', e => { if (e.key === 'Enter') onEnter(); });
+            return input;
+        }
+
         function buildPersistentCard(container) {
-            if (document.getElementById('eb-feed-summary-card')) return;
+            if (getCard()) return;
 
             const card = document.createElement('div');
             card.id = 'eb-feed-summary-card';
             card.style.cssText = `
                 background: #1a1a2e; border: 1px solid rgba(255,255,255,0.1);
                 border-radius: 6px; padding: 10px 12px; margin-bottom: 10px;
-                font-family: monospace; color: #e0e0e0; font-size: 0.85em;
+                font-family: inherit; color: #e0e0e0;
             `;
 
-            const header = document.createElement('div');
-            header.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;';
+            // Inline forms (hidden until their button is clicked)
+            const keyForm = buildInlineForm({
+                id: 'eb-gemini-key-form', placeholder: 'Paste Gemini API key', password: true,
+                onSave: v => {
+                    localStorage.setItem(GEMINI_KEY_STORAGE, v);
+                    localStorage.removeItem(GEMINI_KEY_BAD_FLAG);
+                    window.ebRefreshGeminiKeyUI();
+                    setStatus(card, '🔑 Gemini key saved. The button will come back only if Gemini rejects it.');
+                },
+            });
+            const nameForm = buildInlineForm({
+                id: 'eb-char-name-form', allowEmpty: true,
+                placeholder: 'Character name (leave empty to auto-detect)',
+                onOpen: input => { input.value = localStorage.getItem('eb_char_name_override') || ''; },
+                onSave: v => {
+                    if (v) {
+                        localStorage.setItem('eb_char_name_override', v);
+                        setStatus(card, `👤 Name set to "${v}". Used for the mentions card next time you click.`);
+                    } else {
+                        localStorage.removeItem('eb_char_name_override');
+                        setStatus(card, `👤 Override cleared — auto-detected name is "${detectCharacterName(container)}".`);
+                    }
+                },
+            });
+
+            const keyBtn = makeBtn('', { id: 'eb-gemini-key-btn', onClick: () => keyForm.toggle() });
+            const groupBtn = makeBtn('Group', {
+                id: 'eb-feed-summary-group-btn',
+                title: 'Sort posts since last seen into conversations (uses AI), plus a card of posts mentioning your character',
+                onClick: () => runGrouping('group'),
+            });
+            const mentionsBtn = makeBtn('🔔 Mentions', {
+                id: 'eb-feed-summary-mentions-btn',
+                title: 'Show only the posts that mention your character (no AI used). Uses the same range as Group.',
+                onClick: () => runGrouping('mentions'),
+            });
+            const nameBtn = makeBtn('👤', {
+                id: 'eb-feed-summary-name-btn',
+                title: 'Character name used for the mentions card (read from the page). Click to override.',
+                onClick: () => nameForm.toggle(),
+            });
+            const collapseBtn = makeBtn('', { id: 'eb-feed-summary-collapse', title: 'Collapse', onClick: () => setCollapsed(!getCollapsedPref()) });
+            const lookback = buildLookbackInput(() => groupBtn.click());
+
+            const controls = document.createElement('div');
+            controls.style.cssText = 'display:flex; align-items:center; gap:6px; flex-shrink:0;';
+            controls.append(keyBtn, lookback, mentionsBtn, groupBtn, nameBtn, collapseBtn);
 
             const title = document.createElement('span');
             title.textContent = '📰 Feed Summary';
             title.style.cssText = 'font-weight:bold;';
-
-            const controls = document.createElement('div');
-            controls.style.cssText = 'display:flex; align-items:center; gap:6px; flex-shrink:0;';
-
-            const btnStyle = `
-                background: rgb(26, 42, 58); border: 1px solid rgb(74, 144, 217);
-                border-radius: 4px; color: rgb(74, 144, 217);
-                font-size: 0.85em; font-family: monospace; cursor: pointer; padding: 2px 8px;
-            `;
-
-            const countLabel = document.createElement('label');
-            countLabel.textContent = 'Posts:';
-            countLabel.style.cssText = 'opacity:0.85;';
-
-            const countInput = document.createElement('input');
-            countInput.id = 'eb-feed-summary-count-input';
-            countInput.type = 'number';
-            countInput.min = '1';
-            countInput.value = getPostCountPref();
-            countInput.style.cssText = `
-                width: 56px; background:#16213e; border:1px solid rgba(255,255,255,0.2);
-                border-radius:4px; color:#e0e0e0; padding:3px 6px; font-family:monospace;
-            `;
-
-            const runBtn = document.createElement('button');
-            runBtn.id = 'eb-feed-summary-run-btn';
-            runBtn.type = 'button';
-            runBtn.textContent = 'Summarize';
-            runBtn.style.cssText = btnStyle + 'font-weight:bold;';
-            runBtn.addEventListener('click', () => runSummarization());
-            countInput.addEventListener('keydown', e => { if (e.key === 'Enter') runBtn.click(); });
-
-            const lastSeenBtn = document.createElement('button');
-            lastSeenBtn.id = 'eb-feed-summary-lastseen-btn';
-            lastSeenBtn.type = 'button';
-            lastSeenBtn.textContent = 'Since Last Seen';
-            lastSeenBtn.title = "Summarize everything since the game's last-seen marker (does nothing if the game isn't showing one)";
-            lastSeenBtn.style.cssText = btnStyle;
-            lastSeenBtn.addEventListener('click', () => runSummarizationSinceLastSeen());
-
-            const collapseBtn = document.createElement('button');
-            collapseBtn.id = 'eb-feed-summary-collapse';
-            collapseBtn.type = 'button';
-            collapseBtn.title = 'Collapse';
-            collapseBtn.style.cssText = btnStyle;
-            collapseBtn.addEventListener('click', () => setCollapsed(!getCollapsedPref()));
-
-            controls.appendChild(countLabel);
-            controls.appendChild(countInput);
-            controls.appendChild(runBtn);
-            controls.appendChild(lastSeenBtn);
-            controls.appendChild(collapseBtn);
-            header.appendChild(title);
-            header.appendChild(controls);
-
-            const body = document.createElement('div');
-            body.id = 'eb-feed-summary-body';
-            body.style.cssText = 'margin-top:6px; line-height:1.4; white-space:pre-wrap; opacity:0.7;';
-            body.textContent = 'Click Summarize to generate a summary of the most recent posts.';
+            const header = document.createElement('div');
+            header.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;';
+            header.append(title, controls);
 
             const status = document.createElement('div');
             status.id = 'eb-feed-summary-status';
             status.style.cssText = 'margin-top:6px; font-size:0.85em; opacity:0.75;';
+            const groupsOut = document.createElement('div');
+            groupsOut.id = 'eb-feed-groups';
 
-            card.appendChild(header);
-            card.appendChild(body);
-            card.appendChild(status);
+            card.append(header, keyForm, nameForm, status, groupsOut);
 
             // Sits above the scrollable feed box (a sibling before #events), not inside it
             const parent = container.parentElement;
             if (parent) parent.insertBefore(card, container);
             else container.insertBefore(card, container.firstChild); // fallback if #events has no parent
 
+            // Show the key button only when there is no key, or Gemini rejected the stored one
+            window.ebRefreshGeminiKeyUI = () => {
+                const bad = !!localStorage.getItem(GEMINI_KEY_BAD_FLAG);
+                const need = !getGeminiKey() || bad;
+                keyBtn.style.display = need ? '' : 'none';
+                keyBtn.textContent = bad ? '🔑 Gemini key problem' : '🔑 Gemini key';
+                keyBtn.title = bad ? 'Gemini rejected your API key — click to enter a new one' : 'Add your Gemini API key (stored only in this browser)';
+                if (!need) keyForm.style.display = 'none';
+            };
+            window.ebRefreshGeminiKeyUI();
+
             applyCollapsedState(card, getCollapsedPref());
-        }
-
-        // ── Orchestration ────────────────────────────────────────────
-        function setSummaryButtonsBusy(card, busy, activeBtn) {
-            const runBtn = card.querySelector('#eb-feed-summary-run-btn');
-            const lastSeenBtn = card.querySelector('#eb-feed-summary-lastseen-btn');
-            if (runBtn) {
-                runBtn.disabled = busy;
-                if (activeBtn === runBtn) runBtn.textContent = busy ? 'Summarizing…' : 'Summarize';
-            }
-            if (lastSeenBtn) {
-                lastSeenBtn.disabled = busy;
-                if (activeBtn === lastSeenBtn) lastSeenBtn.textContent = busy ? 'Summarizing…' : 'Since Last Seen';
-            }
-        }
-
-        async function summarizeAndRender(card, posts, activeBtn, shortfallNote) {
-            const body = card.querySelector('#eb-feed-summary-body');
-
-            if (!posts.length) {
-                if (body) { body.style.opacity = '0.7'; body.textContent = 'No posts found in the feed to summarize.'; }
-                setStatus(card, '');
-                return;
-            }
-
-            summarizing = true;
-            lastRunUsedFallback = false;
-            setSummaryButtonsBusy(card, true, activeBtn);
-            setStatus(card, 'Summarizing…');
-            currentStatusFn = (msg) => setStatus(card, msg);
-
-            try {
-                const summary = await summarizePosts(posts, (i, n) => {
-                    setStatus(card, `Summarizing part ${i} of ${n}…`);
-                });
-
-                if (body) {
-                    body.style.opacity = '1';
-                    body.textContent = summary || '(No summary produced.)';
-                }
-                const notes = [];
-                if (shortfallNote) notes.push(shortfallNote);
-                if (lastRunUsedFallback) notes.push('Generated via local AI — Gemini was unavailable.');
-                setStatus(card, notes.join(' '));
-            } catch (err) {
-                console.error('[Everborne FeedSummary] Error:', err);
-                setStatus(card, `⚠ Summary failed: ${err.message}`);
-            } finally {
-                summarizing = false;
-                currentStatusFn = () => {};
-                setSummaryButtonsBusy(card, false, activeBtn);
-            }
-        }
-
-        async function runSummarization() {
-            const container = getEventsContainer();
-            const card = document.getElementById('eb-feed-summary-card');
-            if (!container || !card || summarizing) return;
-
-            const countInput = card.querySelector('#eb-feed-summary-count-input');
-            const runBtn = card.querySelector('#eb-feed-summary-run-btn');
-
-            let count = parseInt(countInput?.value, 10);
-            if (!Number.isFinite(count) || count < 1) count = getPostCountPref();
-            count = Math.max(1, count);
-            setPostCountPref(count);
-            if (countInput) countInput.value = count;
-
-            const posts = collectRecentPosts(container, count);
-            await summarizeAndRender(card, posts, runBtn,
-                posts.length < count ? `Only ${posts.length} post(s) were available in the feed.` : '');
-        }
-
-        async function runSummarizationSinceLastSeen() {
-            const container = getEventsContainer();
-            const card = document.getElementById('eb-feed-summary-card');
-            if (!container || !card || summarizing) return;
-
-            const posts = collectPostsSinceLastSeen(container);
-            if (posts === null) return; // No last-seen marker available — no-op
-
-            const lastSeenBtn = card.querySelector('#eb-feed-summary-lastseen-btn');
-            await summarizeAndRender(card, posts, lastSeenBtn, '');
+            matchGameFont(card);
         }
 
         function initFeedSummaryUI() {
             const container = getEventsContainer();
             if (!container) { setTimeout(initFeedSummaryUI, 1000); return; }
             buildPersistentCard(container);
+            watchLastSeen(container);
         }
 
         if (document.readyState === 'loading') {
@@ -2039,7 +2510,7 @@ WRONG — embellished, invents sensory detail, far longer than the input: Zythol
             initFeedSummaryUI();
         }
 
-        window.ebFeedSummary = { summarize: () => runSummarization() };
+        window.ebFeedSummary = { group: () => runGrouping('group'), mentions: () => runGrouping('mentions') };
 
         console.log('[Everborne FeedSummary] Ready.');
     })();
