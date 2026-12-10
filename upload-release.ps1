@@ -48,8 +48,13 @@ Write-Host "    APK built: $apkPath" -ForegroundColor Green
 
 # ── Replace existing release with the same tag ───────────────────────────────
 Write-Host "`n==> Checking for existing release $tagName..." -ForegroundColor Cyan
+# gh writes "release not found" to stderr; under -Stop that would be fatal in PS 5.1.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 gh release view $tagName --repo $SLUG *> $null
-if ($LASTEXITCODE -eq 0) {
+$releaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if ($releaseExists) {
     Write-Host "    Release already exists. Deleting..." -ForegroundColor Yellow
     gh release delete $tagName --repo $SLUG --yes --cleanup-tag
     if ($LASTEXITCODE -ne 0) { throw "Failed to delete existing release." }
